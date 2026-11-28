@@ -922,7 +922,7 @@ void ScribbleTest::runServerTests()
       check(okDisabled, "OK disabled until name entered");
       check(dlgDump.find("dialog \"Whiteboard Login\" modal\n") == 0
           && dlgDump.find("\"Enter your name to identify you in the whiteboard\"") != std::string::npos
-          && dlgDump.find("\"User\"\n") != std::string::npos && dlgDump.find("textedit focused\n") != std::string::npos
+          && dlgDump.find("\"User\"\n") != std::string::npos && dlgDump.find("textedit focused cursor=0\n") != std::string::npos
           && dlgDump.find("Password") == std::string::npos && dlgDump.find("button \"OK\" disabled\n") != std::string::npos
           && dlgDump.find("button \"Cancel\"\n") != std::string::npos, "UI dump of login dialog:\n" + dlgDump);
       checkUi("name dialog driven");
