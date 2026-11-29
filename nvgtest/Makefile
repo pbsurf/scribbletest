@@ -62,7 +62,7 @@ ifneq ($(SANITIZE),)
   OPT += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
   LIBS += -fsanitize=$(SANITIZE)
 endif
-CFLAGS = $(OPT) -std=gnu99 -MMD -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $(WARN_EXTRA)
+CFLAGS = $(OPT) -std=gnu99 -MMD -MP -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $(WARN_EXTRA)
 CPPFLAGS = -I$(NVGSRC) -I$(NVGXC)/glad -isystem $(NVGXC)/example/stb -isystem $(NVGXC)/example $(DEFS)
 
 OBJS = $(BUILDDIR)/nvgtest.o $(BUILDDIR)/nanovg.o $(if $(GLAD),$(BUILDDIR)/glad.o)
