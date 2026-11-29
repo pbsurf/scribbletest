@@ -90,6 +90,9 @@ else
   echo "base: nanovgXC $(git -C "$NVGXC" rev-parse --short "$BASE"); new: working tree"
 fi
 git -C "$NVGXC" status --short src
+# always rebuild: extracted/copied base sources can be older than the previous base build's objects (git archive
+#  uses commit time), and make variables from the environment (e.g. GLYPH_CACHE=0) aren't tracked by make
+rm -rf "$OUT/build-base" "$OUT/build-new" "$OUT/build-base-android" "$OUT/build-new-android"
 
 # host build is always needed for --compare
 make -s -C "$HERE" -j2 BUILDDIR="$OUT/build-host"
