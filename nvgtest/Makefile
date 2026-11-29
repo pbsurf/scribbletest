@@ -1,11 +1,12 @@
 # nvgtest - headless nanovgXC render test and benchmark (see nvgtest.c)
 # make [NVGSRC=<nanovgXC src dir>] [BUILDDIR=<dir>] [DEBUG=1] [GLES=1 | ANDROID=1] [SANITIZE=thread|address]
-#  [GLYPH_CACHE=0]
+#  [GLYPH_CACHE=0] [SIMD=0]
 # - NVGSRC selects the nanovgXC sources under test (ab.sh uses this to build a baseline); everything else (glad,
 #  stb, font) always comes from the working tree nanovgXC
 # - use a separate BUILDDIR for each NVGSRC and platform
 # - GLES=1: GLES 3 build for this machine (run w/ EGL_PLATFORM=surfaceless if there's no display)
 # - GLYPH_CACHE=0: nanovg_sw w/o glyph coverage cache (NVGSW_GLYPH_CACHE, nanovg_sw_glyphcache.h; default on)
+# - SIMD=0: nanovg_sw w/o SIMD add-on (NVGSW_SIMD, nanovg_sw_simd.h; default on)
 # - SANITIZE=thread: e.g. for nanovg_sw multithreading: nvgtest --sw 1 --threads 2x2 --bench 3 --warmup 1
 #   (TSan reports races on stderr); SANITIZE=address for memory errors; use a separate BUILDDIR
 # - ANDROID=1: GLES 3 native executable for arm64 Android (run via adb shell, see ab.sh -a); needs NDK
@@ -52,6 +53,10 @@ TARGET = $(BUILDDIR)/nvgtest
 GLYPH_CACHE ?= 1
 ifneq ($(GLYPH_CACHE), 0)
   DEFS += -DNVGSW_GLYPH_CACHE
+endif
+SIMD ?= 1
+ifneq ($(SIMD), 0)
+  DEFS += -DNVGSW_SIMD
 endif
 ifneq ($(SANITIZE),)
   OPT += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
