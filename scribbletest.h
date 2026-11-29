@@ -25,6 +25,7 @@ public:
   void runServerTests();  // whiteboard server (swbserver.cpp) - see swbservertest.cpp
   void runFileTests();  // document saving and external file changes - see filetest.cpp
   void runTextEditTests();  // ugui TextEdit - see textedittest.cpp
+  void runStrokeTests();  // stroke builder - see strokebuildertest.cpp
 
   // set by caller before runAll(): tests to run (all if empty); tests for which refs should be updated from
   //  output if they don't PASS (or all tests if updateAll)
