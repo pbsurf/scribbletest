@@ -2,7 +2,8 @@
 # A/B test of nanovgXC changes: renders all nvgtest scenes w/ nanovgXC/src from BASE_REV (default HEAD) and w/
 #  the working tree, then compares exactly.  Only nanovgXC/src is taken from BASE_REV; nvgtest itself, glad, stb
 #  and fonts come from the working tree.
-# usage: ab.sh [-r BASE_REV | -s BASE_SRC_DIR] [-b NFRAMES] [-g GROUPS] [-q] [-a] [-o OUTDIR] [-- extra nvgtest args]
+# usage: ab.sh [-r BASE_REV | -s BASE_SRC_DIR] [-b NFRAMES] [-g GROUPS] [-t TILINGS] [-q] [-a] [-o OUTDIR]
+#  [-- extra nvgtest args]
 #  -s BASE_SRC_DIR: use this directory (containing nanovg.c etc.) as baseline instead of a git revision, e.g. to
 #   isolate one of several uncommitted changes
 #  -b NFRAMES: also benchmark both builds after comparing, alternating base and new ROUNDS times (default 2) per
@@ -13,8 +14,16 @@
 #   non-text groups run at 1080p 5x.  Use to focus on where a change is expected to matter.
 #  -q: quick: compare and benchmark only the sdf-srgb config, -b 10 if -b not given (for iterating; finish w/ a
 #   full run: all configs, more rounds)
-#  -a: run on Android device (adb; arm64): builds w/ NDK, pushes to /data/local/tmp/nvgtest, pulls images back
-# exit code 1 if any image differs
+#  -a: run on Android device (adb; arm64): builds w/ NDK, pushes to /data/local/tmp/nvgtest, pulls images back;
+#   nvgtest is pinned (taskset) to one of the fastest cores the adb shell may use, w/ a busy loop on another core of
+#   that cluster: otherwise the scheduler may put nvgtest on little cores, and the governor clocks the cluster down
+#   while nvgtest waits for the GPU (S22: 0.84 vs 1.87 GHz; nanovg CPU time ~3x higher, and dependent on GPU time);
+#   env PIN=<hex mask> / SPIN=<hex mask> to choose cores for nvgtest / the busy loop, 0 to disable either
+#  -t TILINGS: also check nanovg_sw multithreading: for each config, render the new build w/ --sw 1 single
+#   threaded and w/ --threads for each comma-separated tiling (e.g. 2x2,3x2,5x1) and compare; differences of +-1
+#   are allowed (w/ tiles split in x, winding from edges left of a tile is summed in a different order), larger
+#   ones fail
+# exit code 1 if any image differs (or a threaded image differs by more than 1)
 set -e
 set -f  # no globbing: scene patterns like write_* are passed to nvgtest
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -27,19 +36,21 @@ OUT=$HERE/out
 # ';'-separated groups of nvgtest args, each run separately: text is cheap per pixel so needs a large frame and many
 #  repeats; paths are much more expensive
 BGROUPSEL=text,write,svg,paths
+TILINGS=
 QUICK=0
 ROUNDS=${ROUNDS:-2}
 DEV=/data/local/tmp/nvgtest
-while getopts "r:s:b:g:o:qa" opt; do
+while getopts "r:s:b:g:t:o:qa" opt; do
   case $opt in
     r) BASE=$OPTARG ;;
     s) BASESRC=$(cd "$OPTARG" && pwd) ;;
     b) BENCH=$OPTARG ;;
     o) OUT=$OPTARG ;;
     g) BGROUPSEL=$OPTARG ;;
+    t) TILINGS=$OPTARG ;;
     q) QUICK=1 ;;
     a) ANDROID=1 ;;
-    *) sed -n '2,19p' "$0"; exit 2 ;;
+    *) sed -n '2,28p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
@@ -85,6 +96,27 @@ make -s -C "$HERE" -j2 BUILDDIR="$OUT/build-host"
 if [ $ANDROID -ne 0 ]; then
   adb get-state >/dev/null || { echo "no Android device"; exit 2; }
   echo "device: $(adb shell getprop ro.product.model) ($(adb shell getprop ro.hardware))"
+  if [ -z "$PIN" ]; then
+    # fastest cores (max cpuinfo_max_freq) within the shell's affinity mask (S22: 0x3f, so prime core 7 is excluded)
+    shellmask=$((16#$(adb shell 'taskset -p $$' | sed 's/.*: //' | tr -d '\r')))
+    best=0; PIN=0
+    for cpu in $(seq 0 31); do
+      [ $(( (shellmask >> cpu) & 1 )) -eq 0 ] && continue
+      f=$(adb shell "cat /sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq" 2>/dev/null | tr -d '\r')
+      [ -z "$f" ] && continue
+      if [ "$f" -gt "$best" ]; then best=$f; PIN=$((1 << cpu)); elif [ "$f" -eq "$best" ]; then PIN=$((PIN | (1 << cpu))); fi
+    done
+    # lowest of these cores for nvgtest, the others (same max freq, so presumably same cluster) for the busy loop
+    if [ -z "$SPIN" ]; then
+      low=$((PIN & -PIN))
+      SPIN=$(printf '%x' $((PIN & ~low)))
+      PIN=$low
+    fi
+    PIN=$(printf '%x' $PIN)
+  fi
+  SPIN=${SPIN:-0}
+  [ "$PIN" != "0" ] && echo "nvgtest pinned to cores w/ mask 0x$PIN"
+  [ "$SPIN" != "0" ] && echo "busy loop (keeps cluster clock up) on cores w/ mask 0x$SPIN"
   make -s -C "$HERE" -j2 ANDROID=1 NVGSRC="$OUT/base-src/src" BUILDDIR="$OUT/build-base-android"
   make -s -C "$HERE" -j2 ANDROID=1 BUILDDIR="$OUT/build-new-android"
   adb shell "rm -rf $DEV && mkdir -p $DEV"
@@ -105,7 +137,13 @@ run() {
   if [ $ANDROID -ne 0 ]; then
     local args="" a
     for a in "$@"; do args="$args '$a'"; done  # quote for device shell (scene patterns)
-    adb shell "cd $DEV && ./nvgtest-$build $args" 2>/dev/null
+    local pin="" spin=":" unspin=":"
+    [ "$PIN" != "0" ] && pin="taskset $PIN"
+    if [ "$SPIN" != "0" ]; then
+      spin="taskset $SPIN sh -c 'while :; do :; done' & SP=\$!; sleep 0.5"
+      unspin="kill \$SP"
+    fi
+    adb shell "cd $DEV || exit 1; $spin; $pin ./nvgtest-$build $args; r=\$?; $unspin; exit \$r" 2>/dev/null
   else
     "$OUT/build-$build/nvgtest" "$@" 2>/dev/null
   fi
@@ -130,6 +168,24 @@ for cfg in "${CONFIGS[@]}"; do
   done
   echo "== $name"
   "$OUT/build-host/nvgtest" --compare "$OUT/base/$name" "$OUT/new/$name" --diff "$OUT/diff/$name" || STATUS=1
+  # nanovg_sw multithreading: threaded vs single threaded, new build
+  for tiling in 1x1 ${TILINGS//,/ }; do
+    [ -z "$TILINGS" ] && break
+    dir=$OUT/mt/$name/$tiling
+    rm -rf "$dir"
+    mkdir -p "$OUT/mt/$name"
+    if [ $ANDROID -ne 0 ]; then
+      run new $args --sw 1 --threads $tiling --out "$DEV/out-mt-$name-$tiling" "$@" >/dev/null
+      adb pull "$DEV/out-mt-$name-$tiling" "$dir" >/dev/null
+    else
+      run new $args --sw 1 --threads $tiling --out "$dir" "$@"
+    fi
+    [ $tiling = 1x1 ] && continue
+    echo "== $name: nanovg_sw $tiling threads vs single thread"
+    "$OUT/build-host/nvgtest" --compare "$OUT/mt/$name/1x1" "$dir" --diff "$OUT/diff/mt-$name-$tiling" \
+        | awk '{ print } / DIFF / { for (i = 1; i < NF; ++i) if ($i == "max" && $(i+1) > 1) bad = 1 }
+            / MISSING / { bad = 1 } END { exit bad }' || STATUS=1
+  done
 done
 
 if [ "$BENCH" -gt 0 ]; then

@@ -43,6 +43,73 @@
 #define NANOSVG_IMPLEMENTATION
 #include "nanosvg.h"
 
+// --threads: minimal thread pool for nvgswSetThreading - nanovg_sw submits one task per tile, then waits for all
+#include <pthread.h>
+#define POOL_QUEUE 256  // must exceed the number of tasks submitted before poolWait (= number of tiles)
+typedef struct { taskFn_t fn; void* arg; } PoolTask;
+static PoolTask poolQueue[POOL_QUEUE];
+static unsigned int poolHead = 0, poolTail = 0;
+static int poolPending = 0, poolQuit = 0, poolNThreads = 0;
+static pthread_t poolThreads[POOL_QUEUE];
+static pthread_mutex_t poolMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t poolTaskCond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t poolDoneCond = PTHREAD_COND_INITIALIZER;
+
+static void* poolWorker(void* unused)
+{
+  pthread_mutex_lock(&poolMutex);
+  for(;;) {
+    while(poolHead == poolTail && !poolQuit)
+      pthread_cond_wait(&poolTaskCond, &poolMutex);
+    if(poolHead == poolTail) break;  // quit and queue empty
+    PoolTask task = poolQueue[poolHead++ % POOL_QUEUE];
+    pthread_mutex_unlock(&poolMutex);
+    task.fn(task.arg);
+    pthread_mutex_lock(&poolMutex);
+    if(--poolPending == 0)
+      pthread_cond_broadcast(&poolDoneCond);
+  }
+  pthread_mutex_unlock(&poolMutex);
+  return NULL;
+}
+
+static void poolSubmit(taskFn_t fn, void* arg)
+{
+  pthread_mutex_lock(&poolMutex);
+  poolQueue[poolTail++ % POOL_QUEUE] = (PoolTask){fn, arg};
+  ++poolPending;
+  pthread_cond_signal(&poolTaskCond);
+  pthread_mutex_unlock(&poolMutex);
+}
+
+static void poolWait(void)
+{
+  pthread_mutex_lock(&poolMutex);
+  while(poolPending > 0)
+    pthread_cond_wait(&poolDoneCond, &poolMutex);
+  pthread_mutex_unlock(&poolMutex);
+}
+
+static int poolInit(int n)
+{
+  for(poolNThreads = 0; poolNThreads < n && poolNThreads < POOL_QUEUE; ++poolNThreads) {
+    if(pthread_create(&poolThreads[poolNThreads], NULL, poolWorker, NULL) != 0)
+      return 0;
+  }
+  return 1;
+}
+
+static void poolShutdown(void)
+{
+  pthread_mutex_lock(&poolMutex);
+  poolQuit = 1;
+  pthread_cond_broadcast(&poolTaskCond);
+  pthread_mutex_unlock(&poolMutex);
+  for(int ii = 0; ii < poolNThreads; ++ii)
+    pthread_join(poolThreads[ii], NULL);
+  poolNThreads = 0;
+}
+
 // data files (font, SVGs) are looked up by name in --data DIR if given, otherwise in NVGTEST_DATA_DIRS
 #ifndef NVGTEST_DATA_DIRS
 #error "NVGTEST_DATA_DIRS (':'-separated list of directories w/ data files) must be defined"
@@ -759,6 +826,7 @@ static void benchScene(Renderer* r, const Scene* scene, int nframes, int warmup)
   double* gpu = malloc(nframes*sizeof(double));
   double* cpu = malloc(nframes*sizeof(double));
   double* wall = malloc(nframes*sizeof(double));
+  double* total = malloc(nframes*sizeof(double));
   for(int ii = -warmup; ii < nframes; ++ii) {
     if(!sw) glFinish();
     GLuint64 ns = 0;
@@ -779,17 +847,21 @@ static void benchScene(Renderer* r, const Scene* scene, int nframes, int warmup)
       gpu[ii] = ns*1E-6;
       cpu[ii] = (t1 - t0)*1E3;
       wall[ii] = (t2 - t1)*1E3;
+      total[ii] = (t2 - t0)*1E3;
     }
   }
   qsort(gpu, nframes, sizeof(double), cmpDouble);
   qsort(cpu, nframes, sizeof(double), cmpDouble);
   qsort(wall, nframes, sizeof(double), cmpDouble);
-  printf("%-14s flush med %8.3f min %8.3f  gpu med %8.3f min %8.3f  cpu med %8.3f ms\n", scene->name,
-      wall[nframes/2], wall[0], gpu[nframes/2], gpu[0], cpu[nframes/2]);
+  qsort(total, nframes, sizeof(double), cmpDouble);
+  // total (whole frame) last, so existing column numbers (ab.sh) are unchanged; compare w/ skbench total
+  printf("%-14s flush med %8.3f min %8.3f  gpu med %8.3f min %8.3f  cpu med %8.3f ms  total med %8.3f min %8.3f\n",
+      scene->name, wall[nframes/2], wall[0], gpu[nframes/2], gpu[0], cpu[nframes/2], total[nframes/2], total[0]);
   fflush(stdout);
   free(gpu);
   free(cpu);
   free(wall);
+  free(total);
 #ifndef NVGTEST_GLES
   if(!sw) glDeleteQueries(1, &query);
 #endif
@@ -928,8 +1000,10 @@ static void usage(void)
          "  --gpu-repeat K   submit each frame's GL draws K times (CPU work once; default 1) - use for benchmarking\n"
          "                   on mobile: w/ --repeat, the GPU is idle during nanovg CPU work and may be downclocked\n"
          "  --font PATH      .ttf to use (default Roboto-Regular.ttf from data dirs)\n"
-         "  --sw 0|1         render w/ nanovg_sw (XC paths, single thread) instead of GL; for --bench, flush =\n"
-         "                   rasterization time (nvgEndFrame)\n");
+         "  --sw 0|1         render w/ nanovg_sw (XC paths) instead of GL; for --bench, flush = rasterization time\n"
+         "                   (nvgEndFrame)\n"
+         "  --threads XxY    w/ --sw: split framebuffer into X x Y tiles, each rendered by its own thread (default\n"
+         "                   1x1 = single thread, no pool); output should be identical to single thread\n");
 }
 
 int main(int argc, char* argv[])
@@ -938,6 +1012,7 @@ int main(int argc, char* argv[])
   const char* sceneNames[64];
   int nSceneNames = 0;
   int sw = 0, sdf = 1, srgb = 1, w = 1024, h = 1024, bench = 0, warmup = 10, repeat = 1, gpuRepeat = 1;
+  int xthreads = 1, ythreads = 1;
   float atlasPx = 48;
   const char* fontPath = NULL;
 
@@ -963,6 +1038,10 @@ int main(int argc, char* argv[])
     else if(strcmp(arg, "--sw") == 0) sw = atoi(val);
     else if(strcmp(arg, "--atlas") == 0) atlasPx = atof(val);
     else if(strcmp(arg, "--size") == 0) sscanf(val, "%dx%d", &w, &h);
+    else if(strcmp(arg, "--threads") == 0) {
+      if(sscanf(val, "%dx%d", &xthreads, &ythreads) != 2 || xthreads < 1 || ythreads < 1
+          || xthreads*ythreads > POOL_QUEUE) { usage(); return 2; }
+    }
     else if(strcmp(arg, "--bench") == 0) bench = atoi(val);
     else if(strcmp(arg, "--warmup") == 0) warmup = atoi(val);
     else if(strcmp(arg, "--repeat") == 0) repeat = atoi(val);
@@ -994,8 +1073,10 @@ int main(int argc, char* argv[])
 
   if(!sw && !initGL())
     return 1;
+  char swdesc[64];
+  snprintf(swdesc, sizeof(swdesc), "XC, %dx%d threads", xthreads, ythreads);
   fprintf(stderr, "nvgtest: %s (%s); %s text, srgb %d, %dx%d\n", sw ? "nanovg_sw" : (const char*)glGetString(GL_RENDERER),
-      sw ? "XC" : (const char*)glGetString(GL_VERSION), sdf ? "SDF" : "summed", srgb, w, h);
+      sw ? swdesc : (const char*)glGetString(GL_VERSION), sdf ? "SDF" : "summed", srgb, w, h);
 
   Renderer r;
   memset(&r, 0, sizeof(r));
@@ -1004,6 +1085,11 @@ int main(int argc, char* argv[])
   if(sw) {
     r.vg = nvgswCreate(nvgFlags | NVGSW_PATHS_XC);
     r.swbuf = malloc((size_t)w*h*4);
+    // threading must be set up before nvgswSetFramebuffer
+    if(r.vg && xthreads*ythreads > 1) {
+      if(!poolInit(xthreads*ythreads)) { fprintf(stderr, "nvgtest: unable to create threads\n"); return 1; }
+      nvgswSetThreading(r.vg, xthreads, ythreads, poolSubmit, poolWait);
+    }
     if(r.vg) nvgswSetFramebuffer(r.vg, r.swbuf, w, h, 0, 8, 16, 24);
   }
   else
@@ -1058,6 +1144,7 @@ int main(int argc, char* argv[])
 
   if(sw) {
     nvgswDelete(r.vg);
+    poolShutdown();
     free(r.swbuf);
   }
   else {

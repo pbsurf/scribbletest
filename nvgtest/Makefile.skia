@@ -1,0 +1,39 @@
+# skbench (Skia counterpart of nvgtest - see skbench.cpp): make -f Makefile.skia [SKIA=<dir>] [ANDROID=1]
+# - ANDROID=1: arm64 native executable (run via adb shell from /data/local/tmp/nvgtest like nvgtest; data files
+#   pushed alongside); needs $(SKIA)/android/skia-binaries/libskia.a (rust-skia aarch64-linux-android-ganesh-gl-...)
+# SKIA dir contains bin/skia-binaries/libskia.a (prebuilt, from https://github.com/rust-skia/skia-binaries/releases,
+#  e.g. 0.158.0 ...-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf.tar.gz) and src/ = matching Skia source for
+#  headers (github.com/rust-skia/skia at the commit of rust-skia's skia-bindings/skia submodule for that release)
+
+SKIA ?= $(HOME)/skia
+NVGXC := $(abspath ../../nanovgXC)
+DATA_DIRS = $(NVGXC)/example:$(NVGXC)/example/svg:$(NVGXC)/example/fonts:$(abspath ../../scribbleres)
+ANDROID ?= 0
+CXX = g++
+CXXFLAGS = -g -O2 -std=c++20 -MMD -Wall -Wno-unused-function
+DEFS = -DNVGTEST_DATA_DIRS='"$(DATA_DIRS)"'
+LIBS = $(SKIA)/bin/skia-binaries/libskia.a -lEGL -lfontconfig -lfreetype -lpthread -ldl -lm
+ifneq ($(ANDROID), 0)
+  ANDROID_NDK ?= $(lastword $(sort $(wildcard $(HOME)/android-sdk/ndk/*)))
+  CXX = $(ANDROID_NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++
+  DEFS = -DNVGTEST_GLES -DNVGTEST_DATA_DIRS='"/data/local/tmp/nvgtest"'
+  LIBS = $(SKIA)/android/skia-binaries/libskia.a -lEGL -lGLESv3 -llog -landroid -lm -static-libstdc++
+  BUILDDIR ?= AndroidRelease
+endif
+BUILDDIR ?= Release
+TARGET = $(BUILDDIR)/skbench
+CPPFLAGS = -DSK_RELEASE -DNDEBUG $(DEFS) -isystem $(SKIA)/src -isystem $(NVGXC)/example/stb -isystem $(NVGXC)/example
+
+all: $(TARGET)
+
+$(TARGET): $(BUILDDIR)/skbench.o
+	$(CXX) -o $@ $^ $(LIBS)
+
+$(BUILDDIR)/skbench.o: skbench.cpp | $(BUILDDIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c -o $@ $<
+
+$(BUILDDIR):
+	mkdir -p $@
+
+.PHONY: all
+-include $(BUILDDIR)/skbench.d
