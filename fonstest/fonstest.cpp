@@ -99,6 +99,8 @@ static const BreakCase breakCases[] = {
   {"abcdefg hi", 3, "abc|def|g|hi"},  // forced breaks in long word, then break at space
   {"well-known", 6, "well-|known"},  // break after dash
   {"abc -123", 6, "abc|-123"},  // no break after "<space>-" (likely a negative number)
+  {"-12345", 3, "-12|345"},  // ... or after "-" at start of text or line, or after tab
+  {"x\n-12345\t-6789", 3, "x|-12|345|-67|89"},
   {"path/to/file", 6, "path/|to/|file"},  // break after slash
   {"1990\u20132000", 5, "1990\u2013|2000"},  // break after en dash
   {"\u00e9\u00e9\u00e9\u00e9\u00e9", 3, "\u00e9\u00e9\u00e9|\u00e9\u00e9"},  // maxChars counts codepoints
