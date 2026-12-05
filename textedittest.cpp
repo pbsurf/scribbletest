@@ -89,12 +89,16 @@ struct TextEditFixture
     return wasOpen;
   }
 
-  // run event loop until queued input has been sent and processed
+  // run event loop until queued input has been sent and processed: queued mouse events and steps are sent by
+  //  uiDriverPoll() at end of layoutAndDraw(), so the queue can be empty while the last events sent are still
+  //  waiting in platform event queue - keep going for minIters iterations after queue becomes empty (previously,
+  //  w/ minIters iterations total, events sent late on a slow machine (CI) were processed only by next action)
   void settle(int minIters = 4)
   {
-    for(int ii = 0; ii < 1000; ++ii) {
+    for(int ii = 0, idle = 0; ii < 1000; ++ii) {
       bool busy = ui.mousePending() || ui.pendingSteps() > 0;
-      if(!busy && ii >= minIters) break;
+      idle = busy ? 0 : idle + 1;
+      if(idle > minIters) break;
       platformProcessEvents(false);
       Application::layoutAndDraw();
       if(busy)
